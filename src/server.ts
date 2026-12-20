@@ -21,8 +21,16 @@ const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
 db.exec(`CREATE TABLE IF NOT EXISTS admins (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, api_key_hash TEXT UNIQUE NOT NULL, api_key_last4 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+const adminEmail = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
 const adminPassword = process.env.ADMIN_PASSWORD ?? '';
-if (!db.prepare('SELECT id FROM admins LIMIT 1').get() && adminPassword) db.prepare('INSERT INTO admins (id,email,password_hash) VALUES (?,?,?)').run(crypto.randomUUID(), (process.env.ADMIN_EMAIL ?? 'admin@example.com').toLowerCase(), bcrypt.hashSync(adminPassword, 12));
+if (adminEmail && adminPassword) {
+  // Las credenciales de despliegue son la fuente de verdad para el administrador inicial.
+  // Esto también corrige el caso en que el volumen SQLite ya existía con credenciales anteriores.
+  const existing = db.prepare('SELECT id FROM admins ORDER BY rowid LIMIT 1').get() as { id: string } | undefined;
+  const passwordHash = bcrypt.hashSync(adminPassword, 12);
+  if (existing) db.prepare('UPDATE admins SET email=?, password_hash=? WHERE id=?').run(adminEmail, passwordHash, existing.id);
+  else db.prepare('INSERT INTO admins (id,email,password_hash) VALUES (?,?,?)').run(crypto.randomUUID(), adminEmail, passwordHash);
+}
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: process.env.ALLOWED_ORIGINS?.split(',').map((x) => x.trim()) ?? false }));
