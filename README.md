@@ -33,5 +33,15 @@ Para producción con más tráfico conviene sustituir SQLite por PostgreSQL admi
 - Si recibe `423 ACCOUNT_BLOCKED`, debe cortar el acceso a sus rutas protegidas.
 - El bloqueo se ejecuta desde `POST /api/companies/:id/block`; desbloqueo desde `POST /api/companies/:id/unblock`.
 
+### WebSocket en tiempo real
+
+Cada backend de empresa puede abrir `wss://tu-dominio/api/v1/tenant/ws`? No: la ruta WebSocket actual es `wss://tu-dominio/ws`. Después de conectar, autentica enviando:
+
+```json
+{"type":"authenticate","apiKey":"pc_live_..."}
+```
+
+La conexión recibe `connection.ready`, `company.blocked`, `company.unblocked` y `company.settings.updated`. El WebSocket reduce el polling, pero el backend cliente debe consultar `/api/v1/tenant/status` al reconectarse y antes de operaciones críticas.
+
 La clave se almacena únicamente como SHA-256; el JWT solo protege el panel administrativo. Para producción se debe servir detrás de HTTPS, guardar secretos fuera del repositorio, usar una base gestionada con backups, rotación de claves, auditoría y una política de disponibilidad para el endpoint de estado.
 "# ServicioDePagosAdrian" 

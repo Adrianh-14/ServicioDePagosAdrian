@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,8 +11,10 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
+import { WebSocketServer, WebSocket } from 'ws';
 
 const app = express();
+const httpServer = createServer(app);
 const port = Number(process.env.PORT ?? 3100);
 const jwtSecret = process.env.JWT_SECRET ?? '';
 if (jwtSecret.length < 32) throw new Error('JWT_SECRET debe tener al menos 32 caracteres');
@@ -49,10 +52,21 @@ function auth(req: AuthRequest, res: Response, next: NextFunction) {
 }
 const hashKey = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
 const companyById = (id: string) => db.prepare('SELECT id,name,slug,api_key_last4,status,block_message,block_at,unblock_at,created_at,updated_at FROM companies WHERE id=?').get(id);
+const sockets = new Map<string, Set<WebSocket>>();
+function broadcast(companyId: string, event: string) {
+  const company = companyById(companyId) as any;
+  const clients = sockets.get(companyId); if (!company || !clients) return;
+  const message = JSON.stringify({ event, timestamp: new Date().toISOString(), allowed: company.status === 'active', message: company.block_message, company: { id: company.id, name: company.name, slug: company.slug } });
+  for (const client of clients) if (client.readyState === WebSocket.OPEN) client.send(message);
+}
 function applySchedules() {
   const now = new Date().toISOString();
-  db.prepare(`UPDATE companies SET status='blocked', updated_at=? WHERE block_at IS NOT NULL AND block_at <= ? AND (unblock_at IS NULL OR unblock_at > ?)`).run(now, now, now);
-  db.prepare(`UPDATE companies SET status='active', updated_at=? WHERE unblock_at IS NOT NULL AND unblock_at <= ?`).run(now, now);
+  const blocked = db.prepare(`SELECT id FROM companies WHERE status != 'blocked' AND block_at IS NOT NULL AND block_at <= ? AND (unblock_at IS NULL OR unblock_at > ?)`).all(now, now) as { id: string }[];
+  db.prepare(`UPDATE companies SET status='blocked', updated_at=? WHERE status != 'blocked' AND block_at IS NOT NULL AND block_at <= ? AND (unblock_at IS NULL OR unblock_at > ?)`).run(now, now, now);
+  const unblocked = db.prepare(`SELECT id FROM companies WHERE status = 'blocked' AND unblock_at IS NOT NULL AND unblock_at <= ?`).all(now) as { id: string }[];
+  db.prepare(`UPDATE companies SET status='active', updated_at=? WHERE status = 'blocked' AND unblock_at IS NOT NULL AND unblock_at <= ?`).run(now, now);
+  for (const company of blocked) broadcast(company.id, 'company.blocked');
+  for (const company of unblocked) broadcast(company.id, 'company.unblocked');
 }
 setInterval(applySchedules, 15000).unref();
 
@@ -78,9 +92,9 @@ app.patch('/api/companies/:id/settings', auth, (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Mensaje o fechas inválidas' });
   if (parsed.data.blockAt && parsed.data.unblockAt && parsed.data.unblockAt <= parsed.data.blockAt) return res.status(400).json({ error: 'La fecha de desbloqueo debe ser posterior al bloqueo' });
   const id = String(req.params.id); const result = db.prepare('UPDATE companies SET block_message=?,block_at=?,unblock_at=?,updated_at=? WHERE id=?').run(parsed.data.blockMessage, parsed.data.blockAt, parsed.data.unblockAt, new Date().toISOString(), id);
-  if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); applySchedules(); res.json({ company: companyById(id) });
+  if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); applySchedules(); broadcast(id, 'company.settings.updated'); res.json({ company: companyById(id) });
 });
-for (const [action, status] of [['block', 'blocked'], ['unblock', 'active']] as const) app.post(`/api/companies/:id/${action}`, auth, (req, res) => { const id = String(req.params.id); const result = db.prepare('UPDATE companies SET status=?,updated_at=? WHERE id=?').run(status, new Date().toISOString(), id); if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); res.json({ company: companyById(id) }); });
+for (const [action, status] of [['block', 'blocked'], ['unblock', 'active']] as const) app.post(`/api/companies/:id/${action}`, auth, (req, res) => { const id = String(req.params.id); const result = db.prepare('UPDATE companies SET status=?,updated_at=? WHERE id=?').run(status, new Date().toISOString(), id); if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); broadcast(id, status === 'blocked' ? 'company.blocked' : 'company.unblocked'); res.json({ company: companyById(id) }); });
 
 // El backend de cada cliente debe consultar esto antes de procesar solicitudes protegidas.
 app.get('/api/v1/tenant/status', (req, res) => {
@@ -93,4 +107,24 @@ app.get('/api/v1/tenant/status', (req, res) => {
   res.json({ allowed: true, company: { id: company.id, name: company.name, slug: company.slug } });
 });
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => { console.error(err); res.status(500).json({ error: 'Error interno del servidor' }); });
-app.listen(port, () => console.log(`Payment Control escuchando en http://localhost:${port}`));
+const wss = new WebSocketServer({ noServer: true });
+httpServer.on('upgrade', (request, socket, head) => {
+  if (request.url !== '/ws') { socket.destroy(); return; }
+  wss.handleUpgrade(request, socket, head, (client) => wss.emit('connection', client));
+});
+wss.on('connection', (client) => {
+  let companyId: string | undefined;
+  const cleanup = () => { if (companyId) { sockets.get(companyId)?.delete(client); if (!sockets.get(companyId)?.size) sockets.delete(companyId); } };
+  client.on('message', (raw) => {
+    try {
+      const data = JSON.parse(raw.toString());
+      if (data.type !== 'authenticate' || typeof data.apiKey !== 'string') return client.close(1008, 'Autenticación requerida');
+      const company = db.prepare('SELECT id,name,slug,status,block_message FROM companies WHERE api_key_hash=?').get(hashKey(data.apiKey)) as any;
+      if (!company) return client.close(1008, 'Credenciales inválidas');
+      const id = String(company.id); companyId = id; if (!sockets.has(id)) sockets.set(id, new Set()); sockets.get(id)!.add(client);
+      client.send(JSON.stringify({ event: 'connection.ready', allowed: company.status === 'active', company: { id: company.id, name: company.name, slug: company.slug }, message: company.block_message }));
+    } catch { client.close(1003, 'Mensaje inválido'); }
+  });
+  client.on('close', cleanup); client.on('error', cleanup);
+});
+httpServer.listen(port, () => console.log(`Payment Control escuchando en http://localhost:${port}`));
