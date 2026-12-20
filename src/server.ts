@@ -23,8 +23,8 @@ fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
 db.exec(`CREATE TABLE IF NOT EXISTS admins (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, api_key_hash TEXT UNIQUE NOT NULL, api_key_last4 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', block_message TEXT NOT NULL DEFAULT 'La cuenta está temporalmente bloqueada por falta de pago.', block_at TEXT, unblock_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
-for (const column of ['block_message TEXT NOT NULL DEFAULT \'La cuenta está temporalmente bloqueada por falta de pago.\'', 'block_at TEXT', 'unblock_at TEXT']) {
+CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, api_key_hash TEXT UNIQUE NOT NULL, api_key_last4 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', warning_message TEXT NOT NULL DEFAULT 'Te avisamos que tu pago está próximo a vencer.', warning_at TEXT, warning_notified_at TEXT, block_message TEXT NOT NULL DEFAULT 'La cuenta está temporalmente bloqueada por falta de pago.', block_at TEXT, unblock_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+for (const column of ['warning_message TEXT NOT NULL DEFAULT \'Te avisamos que tu pago está próximo a vencer.\'', 'warning_at TEXT', 'warning_notified_at TEXT', 'block_message TEXT NOT NULL DEFAULT \'La cuenta está temporalmente bloqueada por falta de pago.\'', 'block_at TEXT', 'unblock_at TEXT']) {
   try { db.exec(`ALTER TABLE companies ADD COLUMN ${column}`); } catch { /* la columna ya existe */ }
 }
 const adminEmail = (process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
@@ -51,12 +51,12 @@ function auth(req: AuthRequest, res: Response, next: NextFunction) {
   try { req.admin = jwt.verify(raw, jwtSecret) as { id: string; email: string }; next(); } catch { return res.status(401).json({ error: 'Token inválido o expirado' }); }
 }
 const hashKey = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
-const companyById = (id: string) => db.prepare('SELECT id,name,slug,api_key_last4,status,block_message,block_at,unblock_at,created_at,updated_at FROM companies WHERE id=?').get(id);
+const companyById = (id: string) => db.prepare('SELECT id,name,slug,api_key_last4,status,warning_message,warning_at,warning_notified_at,block_message,block_at,unblock_at,created_at,updated_at FROM companies WHERE id=?').get(id);
 const sockets = new Map<string, Set<WebSocket>>();
 function broadcast(companyId: string, event: string) {
   const company = companyById(companyId) as any;
   const clients = sockets.get(companyId); if (!company || !clients) return;
-  const message = JSON.stringify({ event, timestamp: new Date().toISOString(), allowed: company.status === 'active', message: company.block_message, company: { id: company.id, name: company.name, slug: company.slug } });
+  const message = JSON.stringify({ event, timestamp: new Date().toISOString(), allowed: company.status === 'active', message: event === 'company.warning' ? company.warning_message : company.block_message, modal: { type: event === 'company.warning' ? 'warning' : 'blocked', title: event === 'company.warning' ? 'Aviso de pago' : 'Acceso bloqueado', message: event === 'company.warning' ? company.warning_message : company.block_message, canContinue: event === 'company.warning' }, company: { id: company.id, name: company.name, slug: company.slug } });
   for (const client of clients) if (client.readyState === WebSocket.OPEN) client.send(message);
 }
 function applySchedules() {
@@ -67,6 +67,9 @@ function applySchedules() {
   db.prepare(`UPDATE companies SET status='active', updated_at=? WHERE status = 'blocked' AND unblock_at IS NOT NULL AND unblock_at <= ?`).run(now, now);
   for (const company of blocked) broadcast(company.id, 'company.blocked');
   for (const company of unblocked) broadcast(company.id, 'company.unblocked');
+  const warnings = db.prepare(`SELECT id FROM companies WHERE status='active' AND warning_at IS NOT NULL AND warning_at <= ? AND warning_notified_at IS NULL AND (block_at IS NULL OR warning_at < block_at)`).all(now) as { id: string }[];
+  db.prepare(`UPDATE companies SET warning_notified_at=? WHERE status='active' AND warning_at IS NOT NULL AND warning_at <= ? AND warning_notified_at IS NULL AND (block_at IS NULL OR warning_at < block_at)`).run(now, now);
+  for (const company of warnings) broadcast(company.id, 'company.warning');
 }
 setInterval(applySchedules, 15000).unref();
 
@@ -79,19 +82,19 @@ app.post('/api/auth/login', (req, res) => {
   const token = jwt.sign({ id: admin.id, email: admin.email }, jwtSecret, { expiresIn: '8h', issuer: 'payment-control' });
   res.json({ token, admin: { email: admin.email } });
 });
-app.get('/api/companies', auth, (_req, res) => { applySchedules(); res.json({ data: db.prepare('SELECT id,name,slug,api_key_last4,status,block_message,block_at,unblock_at,created_at,updated_at FROM companies ORDER BY created_at DESC').all() }); });
+app.get('/api/companies', auth, (_req, res) => { applySchedules(); res.json({ data: db.prepare('SELECT id,name,slug,api_key_last4,status,warning_message,warning_at,warning_notified_at,block_message,block_at,unblock_at,created_at,updated_at FROM companies ORDER BY created_at DESC').all() }); });
 app.post('/api/companies', auth, (req, res) => {
   const parsed = z.object({ name: z.string().trim().min(2).max(120), slug: z.string().trim().toLowerCase().regex(/^[a-z0-9-]+$/).max(60) }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Nombre o identificador inválido' });
   const key = `pc_live_${crypto.randomBytes(24).toString('hex')}`; const now = new Date().toISOString(); const id = crypto.randomUUID();
-  try { db.prepare('INSERT INTO companies (id,name,slug,api_key_hash,api_key_last4,status,block_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)').run(id, parsed.data.name, parsed.data.slug, hashKey(key), key.slice(-4), 'active', 'La cuenta está temporalmente bloqueada por falta de pago.', now, now); } catch { return res.status(409).json({ error: 'El identificador de empresa ya existe' }); }
+  try { db.prepare('INSERT INTO companies (id,name,slug,api_key_hash,api_key_last4,status,warning_message,block_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id, parsed.data.name, parsed.data.slug, hashKey(key), key.slice(-4), 'active', 'Te avisamos que tu pago está próximo a vencer.', 'La cuenta está temporalmente bloqueada por falta de pago.', now, now); } catch { return res.status(409).json({ error: 'El identificador de empresa ya existe' }); }
   res.status(201).json({ company: companyById(id), apiKey: key, warning: 'Guarda esta clave ahora; no se volverá a mostrar.' });
 });
 app.patch('/api/companies/:id/settings', auth, (req, res) => {
-  const parsed = z.object({ blockMessage: z.string().trim().min(5).max(500), blockAt: z.string().datetime({ offset: true }).nullable(), unblockAt: z.string().datetime({ offset: true }).nullable() }).safeParse(req.body);
+  const parsed = z.object({ warningMessage: z.string().trim().min(5).max(500), warningAt: z.string().datetime({ offset: true }).nullable(), blockMessage: z.string().trim().min(5).max(500), blockAt: z.string().datetime({ offset: true }).nullable(), unblockAt: z.string().datetime({ offset: true }).nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Mensaje o fechas inválidas' });
   if (parsed.data.blockAt && parsed.data.unblockAt && parsed.data.unblockAt <= parsed.data.blockAt) return res.status(400).json({ error: 'La fecha de desbloqueo debe ser posterior al bloqueo' });
-  const id = String(req.params.id); const result = db.prepare('UPDATE companies SET block_message=?,block_at=?,unblock_at=?,updated_at=? WHERE id=?').run(parsed.data.blockMessage, parsed.data.blockAt, parsed.data.unblockAt, new Date().toISOString(), id);
+  const id = String(req.params.id); const result = db.prepare('UPDATE companies SET warning_message=?,warning_at=?,warning_notified_at=NULL,block_message=?,block_at=?,unblock_at=?,updated_at=? WHERE id=?').run(parsed.data.warningMessage, parsed.data.warningAt, parsed.data.blockMessage, parsed.data.blockAt, parsed.data.unblockAt, new Date().toISOString(), id);
   if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); applySchedules(); broadcast(id, 'company.settings.updated'); res.json({ company: companyById(id) });
 });
 for (const [action, status] of [['block', 'blocked'], ['unblock', 'active']] as const) app.post(`/api/companies/:id/${action}`, auth, (req, res) => { const id = String(req.params.id); const result = db.prepare('UPDATE companies SET status=?,updated_at=? WHERE id=?').run(status, new Date().toISOString(), id); if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); broadcast(id, status === 'blocked' ? 'company.blocked' : 'company.unblocked'); res.json({ company: companyById(id) }); });
@@ -101,10 +104,11 @@ app.get('/api/v1/tenant/status', (req, res) => {
   applySchedules();
   const key = req.headers['x-company-api-key'];
   if (typeof key !== 'string' || !key.startsWith('pc_live_')) return res.status(401).json({ allowed: false, code: 'INVALID_CREDENTIALS' });
-  const company = db.prepare('SELECT id,name,slug,status,block_message FROM companies WHERE api_key_hash=?').get(hashKey(key)) as any;
+  const company = db.prepare('SELECT id,name,slug,status,warning_message,warning_at,block_message,block_at FROM companies WHERE api_key_hash=?').get(hashKey(key)) as any;
   if (!company) return res.status(401).json({ allowed: false, code: 'INVALID_CREDENTIALS' });
-  if (company.status === 'blocked') return res.status(423).json({ allowed: false, code: 'ACCOUNT_BLOCKED', message: company.block_message, modal: { title: 'Acceso bloqueado', message: company.block_message } });
-  res.json({ allowed: true, company: { id: company.id, name: company.name, slug: company.slug } });
+  if (company.status === 'blocked') return res.status(423).json({ allowed: false, code: 'ACCOUNT_BLOCKED', message: company.block_message, modal: { type: 'blocked', title: 'Acceso bloqueado', message: company.block_message, canContinue: false } });
+  const warningDue = company.warning_at && new Date(company.warning_at) <= new Date() && (!company.block_at || company.warning_at < company.block_at);
+  res.json({ allowed: true, company: { id: company.id, name: company.name, slug: company.slug }, ...(warningDue ? { warning: { type: 'warning', title: 'Aviso de pago', message: company.warning_message, canContinue: true } } : {}) });
 });
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => { console.error(err); res.status(500).json({ error: 'Error interno del servidor' }); });
 const wss = new WebSocketServer({ noServer: true });
