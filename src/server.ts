@@ -90,6 +90,12 @@ app.post('/api/companies', auth, (req, res) => {
   try { db.prepare('INSERT INTO companies (id,name,slug,api_key_hash,api_key_last4,status,warning_message,block_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id, parsed.data.name, parsed.data.slug, hashKey(key), key.slice(-4), 'active', 'Te avisamos que tu pago está próximo a vencer.', 'La cuenta está temporalmente bloqueada por falta de pago.', now, now); } catch { return res.status(409).json({ error: 'El identificador de empresa ya existe' }); }
   res.status(201).json({ company: companyById(id), apiKey: key, warning: 'Guarda esta clave ahora; no se volverá a mostrar.' });
 });
+app.post('/api/companies/:id/rotate-key', auth, (req, res) => {
+  const id = String(req.params.id); const key = `pc_live_${crypto.randomBytes(24).toString('hex')}`;
+  const result = db.prepare('UPDATE companies SET api_key_hash=?,api_key_last4=?,updated_at=? WHERE id=?').run(hashKey(key), key.slice(-4), new Date().toISOString(), id);
+  if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' });
+  res.json({ company: companyById(id), apiKey: key, warning: 'La clave anterior dejó de funcionar. Guarda esta nueva clave ahora.' });
+});
 app.patch('/api/companies/:id/settings', auth, (req, res) => {
   const parsed = z.object({ warningMessage: z.string().trim().min(5).max(500), warningAt: z.string().datetime({ offset: true }).nullable(), blockMessage: z.string().trim().min(5).max(500), blockAt: z.string().datetime({ offset: true }).nullable(), unblockAt: z.string().datetime({ offset: true }).nullable() }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Mensaje o fechas inválidas' });
