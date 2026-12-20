@@ -1,0 +1,71 @@
+import 'dotenv/config';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import helmet from 'helmet';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import Database from 'better-sqlite3';
+import { z } from 'zod';
+
+const app = express();
+const port = Number(process.env.PORT ?? 3100);
+const jwtSecret = process.env.JWT_SECRET ?? '';
+if (jwtSecret.length < 32) throw new Error('JWT_SECRET debe tener al menos 32 caracteres');
+const dbPath = path.resolve(process.env.DATABASE_PATH ?? './data/payments.db');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const db = new Database(dbPath);
+db.pragma('journal_mode = WAL');
+db.exec(`CREATE TABLE IF NOT EXISTS admins (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL, api_key_hash TEXT UNIQUE NOT NULL, api_key_last4 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+const adminPassword = process.env.ADMIN_PASSWORD ?? '';
+if (!db.prepare('SELECT id FROM admins LIMIT 1').get() && adminPassword) db.prepare('INSERT INTO admins (id,email,password_hash) VALUES (?,?,?)').run(crypto.randomUUID(), (process.env.ADMIN_EMAIL ?? 'admin@example.com').toLowerCase(), bcrypt.hashSync(adminPassword, 12));
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(cors({ origin: process.env.ALLOWED_ORIGINS?.split(',').map((x) => x.trim()) ?? false }));
+app.use(express.json({ limit: '20kb' }));
+app.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7' }));
+app.use(express.static(path.resolve('public')));
+
+type AuthRequest = Request & { admin?: { id: string; email: string } };
+function auth(req: AuthRequest, res: Response, next: NextFunction) {
+  const raw = req.headers.authorization?.replace(/^Bearer\s+/i, '');
+  if (!raw) return res.status(401).json({ error: 'Autenticación requerida' });
+  try { req.admin = jwt.verify(raw, jwtSecret) as { id: string; email: string }; next(); } catch { return res.status(401).json({ error: 'Token inválido o expirado' }); }
+}
+const hashKey = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
+const companyById = (id: string) => db.prepare('SELECT id,name,slug,api_key_last4,status,created_at,updated_at FROM companies WHERE id=?').get(id);
+
+app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'payment-control' }));
+app.post('/api/auth/login', (req, res) => {
+  const parsed = z.object({ email: z.string().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Datos de acceso inválidos' });
+  const admin = db.prepare('SELECT id,email,password_hash FROM admins WHERE email=?').get(parsed.data.email.toLowerCase()) as any;
+  if (!admin || !bcrypt.compareSync(parsed.data.password, admin.password_hash)) return res.status(401).json({ error: 'Credenciales incorrectas' });
+  const token = jwt.sign({ id: admin.id, email: admin.email }, jwtSecret, { expiresIn: '8h', issuer: 'payment-control' });
+  res.json({ token, admin: { email: admin.email } });
+});
+app.get('/api/companies', auth, (_req, res) => res.json({ data: db.prepare('SELECT id,name,slug,api_key_last4,status,created_at,updated_at FROM companies ORDER BY created_at DESC').all() }));
+app.post('/api/companies', auth, (req, res) => {
+  const parsed = z.object({ name: z.string().trim().min(2).max(120), slug: z.string().trim().toLowerCase().regex(/^[a-z0-9-]+$/).max(60) }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Nombre o identificador inválido' });
+  const key = `pc_live_${crypto.randomBytes(24).toString('hex')}`; const now = new Date().toISOString(); const id = crypto.randomUUID();
+  try { db.prepare('INSERT INTO companies (id,name,slug,api_key_hash,api_key_last4,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run(id, parsed.data.name, parsed.data.slug, hashKey(key), key.slice(-4), 'active', now, now); } catch { return res.status(409).json({ error: 'El identificador de empresa ya existe' }); }
+  res.status(201).json({ company: companyById(id), apiKey: key, warning: 'Guarda esta clave ahora; no se volverá a mostrar.' });
+});
+for (const [action, status] of [['block', 'blocked'], ['unblock', 'active']] as const) app.post(`/api/companies/:id/${action}`, auth, (req, res) => { const id = String(req.params.id); const result = db.prepare('UPDATE companies SET status=?,updated_at=? WHERE id=?').run(status, new Date().toISOString(), id); if (!result.changes) return res.status(404).json({ error: 'Empresa no encontrada' }); res.json({ company: companyById(id) }); });
+
+// El backend de cada cliente debe consultar esto antes de procesar solicitudes protegidas.
+app.get('/api/v1/tenant/status', (req, res) => {
+  const key = req.headers['x-company-api-key'];
+  if (typeof key !== 'string' || !key.startsWith('pc_live_')) return res.status(401).json({ allowed: false, code: 'INVALID_CREDENTIALS' });
+  const company = db.prepare('SELECT id,name,slug,status FROM companies WHERE api_key_hash=?').get(hashKey(key)) as any;
+  if (!company) return res.status(401).json({ allowed: false, code: 'INVALID_CREDENTIALS' });
+  if (company.status === 'blocked') return res.status(423).json({ allowed: false, code: 'ACCOUNT_BLOCKED', message: 'La cuenta está temporalmente bloqueada.' });
+  res.json({ allowed: true, company: { id: company.id, name: company.name, slug: company.slug } });
+});
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => { console.error(err); res.status(500).json({ error: 'Error interno del servidor' }); });
+app.listen(port, () => console.log(`Payment Control escuchando en http://localhost:${port}`));
